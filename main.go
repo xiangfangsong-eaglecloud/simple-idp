@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"simple-idp/internal/samlmock"
 	"strings"
 )
 
@@ -64,18 +65,45 @@ func casLogin(c *gin.Context) {
 	c.Redirect(http.StatusFound, redirectUrl)
 }
 
-func main() {
+func buildRouter() (*gin.Engine, error) {
 	r := gin.Default()
+
 	oauth2 := r.Group("/oauth2")
 	{
 		oauth2.GET("/sso", sso)
 		oauth2.POST("/token", token)
 	}
+
 	cas := r.Group("/cas")
 	{
 		cas.GET("/login", casLogin)
 	}
-	err := r.Run(":8080")
+
+	samlService, err := samlmock.NewService(samlmock.Config{
+		EntityID:        "http://localhost:8080/saml/metadata",
+		SSOURL:          "http://localhost:8080/saml/sso",
+		CertificatePath: "testdata/saml/idp.crt",
+		PrivateKeyPath:  "testdata/saml/idp.key",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	saml := r.Group("/saml")
+	{
+		saml.GET("/metadata", gin.WrapF(samlService.MetadataHandler))
+		saml.GET("/sso", gin.WrapF(samlService.SSOHandler))
+	}
+
+	return r, nil
+}
+
+func main() {
+	r, err := buildRouter()
+	if err != nil {
+		panic(err)
+	}
+	err = r.Run(":8080")
 	if err != nil {
 		return
 	}
