@@ -1,11 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"compress/flate"
+	"encoding/base64"
+	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -16,6 +23,7 @@ const (
 )
 
 var (
+	formTagPattern     = regexp.MustCompile(`(?s)<form\b[^>]*>`)
 	inputTagPattern    = regexp.MustCompile(`<input\b[^>]*>`)
 	loginButtonPattern = regexp.MustCompile("(?s)<button\\b[^>]*>\\s*" + loginButtonText + "\\s*</button>")
 )
@@ -58,7 +66,12 @@ func TestBuildRouterShowsOAuth2LoginPageBeforeConfirm(t *testing.T) {
 		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
 	}
 
-	assertContainsLoginPage(t, rr.Body.String(), "OAuth2")
+	assertContainsLoginPage(t, rr.Body.String(), "OAuth2", "/oauth2/sso", url.Values{
+		"client_id":     {"test-client"},
+		"response_type": {"code"},
+		"redirect_uri":  {"http://localhost/callback"},
+		"state":         {"test-state"},
+	})
 }
 
 func TestBuildRouterShowsCASLoginPageBeforeConfirm(t *testing.T) {
@@ -78,7 +91,9 @@ func TestBuildRouterShowsCASLoginPageBeforeConfirm(t *testing.T) {
 		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
 	}
 
-	assertContainsLoginPage(t, rr.Body.String(), "CAS")
+	assertContainsLoginPage(t, rr.Body.String(), "CAS", "/cas/login", url.Values{
+		"service": {"http://localhost/serviceValidate"},
+	})
 }
 
 func TestBuildRouterShowsSAMLLoginPageBeforeConfirm(t *testing.T) {
@@ -90,7 +105,7 @@ func TestBuildRouterShowsSAMLLoginPageBeforeConfirm(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/saml/sso", nil)
+	req := httptest.NewRequest(http.MethodGet, "/saml/sso?SAMLRequest=opaque-request&RelayState=relay-123", nil)
 
 	router.ServeHTTP(rr, req)
 
@@ -98,10 +113,95 @@ func TestBuildRouterShowsSAMLLoginPageBeforeConfirm(t *testing.T) {
 		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
 	}
 
-	assertContainsLoginPage(t, rr.Body.String(), "SAML")
+	assertContainsLoginPage(t, rr.Body.String(), "SAML", "/saml/sso", url.Values{
+		"SAMLRequest": {"opaque-request"},
+		"RelayState":  {"relay-123"},
+	})
 }
 
-func assertContainsLoginPage(t *testing.T, body string, protocol string) {
+func TestBuildRouterKeepsOAuth2FlowAfterConfirm(t *testing.T) {
+	t.Parallel()
+
+	router, err := buildRouter()
+	if err != nil {
+		t.Fatalf("buildRouter() error = %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/oauth2/sso?client_id=test-client&response_type=code&redirect_uri=http://localhost/callback&state=test-state&confirm_login=1", nil)
+
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusFound {
+		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusFound, rr.Body.String())
+	}
+
+	location := rr.Header().Get("Location")
+	if !strings.Contains(location, "code=1234567890") {
+		t.Fatalf("oauth2 redirect does not contain code: %s", location)
+	}
+	if !strings.Contains(location, "state=test-state") {
+		t.Fatalf("oauth2 redirect does not preserve state: %s", location)
+	}
+}
+
+func TestBuildRouterKeepsCASFlowAfterConfirm(t *testing.T) {
+	t.Parallel()
+
+	router, err := buildRouter()
+	if err != nil {
+		t.Fatalf("buildRouter() error = %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/cas/login?service=http://localhost/serviceValidate&confirm_login=1", nil)
+
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusFound {
+		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusFound, rr.Body.String())
+	}
+	if !strings.Contains(rr.Header().Get("Location"), "ticket=1234567890") {
+		t.Fatalf("cas redirect does not contain ticket: %s", rr.Header().Get("Location"))
+	}
+}
+
+func TestBuildRouterKeepsSAMLFlowAfterConfirm(t *testing.T) {
+	t.Parallel()
+
+	router, err := buildRouter()
+	if err != nil {
+		t.Fatalf("buildRouter() error = %v", err)
+	}
+
+	samlRequest := buildRedirectEncodedAuthnRequest(
+		t,
+		"req-router-123",
+		"http://sp.example.com/acs",
+		"http://localhost:8080/saml/sso",
+	)
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/saml/sso?SAMLRequest="+url.QueryEscape(samlRequest)+"&RelayState=relay-router-123&confirm_login=1",
+		nil,
+	)
+
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "SAMLResponse") {
+		t.Fatalf("saml response does not contain SAMLResponse field: %s", rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `name="RelayState" value="relay-router-123"`) {
+		t.Fatalf("saml response does not preserve RelayState: %s", rr.Body.String())
+	}
+}
+
+func assertContainsLoginPage(t *testing.T, body string, protocol string, actionPath string, params url.Values) {
 	t.Helper()
 
 	if !strings.Contains(body, loginPageTitle) {
@@ -110,25 +210,87 @@ func assertContainsLoginPage(t *testing.T, body string, protocol string) {
 	if !strings.Contains(body, protocolLabel+protocol) {
 		t.Fatalf("login page does not contain protocol text %q: %s", protocolLabel+protocol, body)
 	}
-	if !strings.Contains(body, "<form") {
-		t.Fatalf("login page does not contain form: %s", body)
+	formTag := extractFormTag(t, body)
+	if got := extractAttributeValue(t, formTag, "action"); got != actionPath {
+		t.Fatalf("login page form action mismatch: got %q want %q body=%s", got, actionPath, body)
+	}
+	if got := strings.ToLower(extractAttributeValue(t, formTag, "method")); got != strings.ToLower(http.MethodGet) {
+		t.Fatalf("login page form method mismatch: got %q want %q body=%s", got, strings.ToLower(http.MethodGet), body)
 	}
 	if !loginButtonPattern.MatchString(body) {
 		t.Fatalf("login page does not contain login button: %s", body)
 	}
-	if !containsConfirmLoginHiddenInput(body) {
-		t.Fatalf("login page does not contain confirm_login hidden input with value %q: %s", confirmLoginValue, body)
+	if got := extractHiddenInputValue(t, body, "confirm_login"); got != confirmLoginValue {
+		t.Fatalf("login page confirm_login mismatch: got %q want %q body=%s", got, confirmLoginValue, body)
+	}
+	for key, values := range params {
+		for _, value := range values {
+			if got := extractHiddenInputValue(t, body, key); got != value {
+				t.Fatalf("login page hidden input mismatch for %q: got %q want %q body=%s", key, got, value, body)
+			}
+		}
 	}
 }
 
-func containsConfirmLoginHiddenInput(body string) bool {
+func extractFormTag(t *testing.T, body string) string {
+	t.Helper()
+
+	tag := formTagPattern.FindString(body)
+	if tag == "" {
+		t.Fatalf("login page does not contain form: %s", body)
+	}
+	return tag
+}
+
+func extractHiddenInputValue(t *testing.T, body string, name string) string {
+	t.Helper()
+
 	for _, tag := range inputTagPattern.FindAllString(body, -1) {
-		if strings.Contains(tag, `type="hidden"`) &&
-			strings.Contains(tag, `name="confirm_login"`) &&
-			strings.Contains(tag, `value="`+confirmLoginValue+`"`) {
-			return true
+		if strings.ToLower(extractAttributeValue(t, tag, "type")) != "hidden" {
+			continue
+		}
+		if extractAttributeValue(t, tag, "name") == name {
+			return extractAttributeValue(t, tag, "value")
 		}
 	}
 
-	return false
+	t.Fatalf("could not find hidden input %q in html: %s", name, body)
+	return ""
+}
+
+func extractAttributeValue(t *testing.T, tag string, attr string) string {
+	t.Helper()
+
+	pattern := regexp.MustCompile(attr + `="([^"]*)"`)
+	matches := pattern.FindStringSubmatch(tag)
+	if len(matches) != 2 {
+		t.Fatalf("could not find attribute %q in tag %s", attr, tag)
+	}
+	return html.UnescapeString(matches[1])
+}
+
+func buildRedirectEncodedAuthnRequest(t *testing.T, requestID, acsURL, destination string) string {
+	t.Helper()
+
+	xmlPayload := fmt.Sprintf(
+		`<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="%s" Version="2.0" IssueInstant="%s" Destination="%s" ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" AssertionConsumerServiceURL="%s"><saml:Issuer>http://sp.example.com/metadata</saml:Issuer></samlp:AuthnRequest>`,
+		requestID,
+		time.Now().UTC().Format(time.RFC3339),
+		destination,
+		acsURL,
+	)
+
+	var compressed bytes.Buffer
+	writer, err := flate.NewWriter(&compressed, flate.DefaultCompression)
+	if err != nil {
+		t.Fatalf("flate.NewWriter() error = %v", err)
+	}
+	if _, err := writer.Write([]byte(xmlPayload)); err != nil {
+		t.Fatalf("writer.Write() error = %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer.Close() error = %v", err)
+	}
+
+	return base64.StdEncoding.EncodeToString(compressed.Bytes())
 }
