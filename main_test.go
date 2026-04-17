@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -28,10 +30,83 @@ var (
 	loginButtonPattern = regexp.MustCompile("(?s)<button\\b[^>]*>\\s*" + loginButtonText + "\\s*</button>")
 )
 
+func testAppConfig() appConfig {
+	return appConfig{
+		SAML: samlConfig{
+			PublicBaseURL: "http://localhost:8080",
+		},
+	}
+}
+
+func TestLoadConfigReadsSAMLPublicBaseURL(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	configBody := "saml:\n  public_base_url: https://idp.example.com\n"
+	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		t.Fatalf("loadConfig() error = %v", err)
+	}
+
+	if cfg.SAML.PublicBaseURL != "https://idp.example.com" {
+		t.Fatalf("unexpected public base url: got %q want %q", cfg.SAML.PublicBaseURL, "https://idp.example.com")
+	}
+}
+
+func TestLoadConfigRejectsMissingSAMLPublicBaseURL(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("saml: {}\n"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
+	}
+
+	_, err := loadConfig(configPath)
+	if err == nil {
+		t.Fatal("expected error for missing public base url")
+	}
+}
+
+func TestBuildRouterUsesConfiguredSAMLPublicBaseURL(t *testing.T) {
+	t.Parallel()
+
+	cfg := appConfig{
+		SAML: samlConfig{
+			PublicBaseURL: "https://idp.example.com",
+		},
+	}
+
+	router, err := buildRouter(cfg)
+	if err != nil {
+		t.Fatalf("buildRouter() error = %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/saml/metadata", nil)
+
+	router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("unexpected status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "https://idp.example.com/saml/metadata") {
+		t.Fatalf("metadata response does not contain configured entity id: %s", rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "https://idp.example.com/saml/sso") {
+		t.Fatalf("metadata response does not contain configured sso url: %s", rr.Body.String())
+	}
+}
+
 func TestBuildRouterExposesSAMLMetadata(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -52,7 +127,7 @@ func TestBuildRouterExposesSAMLMetadata(t *testing.T) {
 func TestBuildRouterShowsOAuth2LoginPageBeforeConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -77,7 +152,7 @@ func TestBuildRouterShowsOAuth2LoginPageBeforeConfirm(t *testing.T) {
 func TestBuildRouterShowsCASLoginPageBeforeConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -99,7 +174,7 @@ func TestBuildRouterShowsCASLoginPageBeforeConfirm(t *testing.T) {
 func TestBuildRouterShowsSAMLLoginPageBeforeConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -122,7 +197,7 @@ func TestBuildRouterShowsSAMLLoginPageBeforeConfirm(t *testing.T) {
 func TestBuildRouterKeepsOAuth2FlowAfterConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -148,7 +223,7 @@ func TestBuildRouterKeepsOAuth2FlowAfterConfirm(t *testing.T) {
 func TestBuildRouterKeepsCASFlowAfterConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}
@@ -169,7 +244,7 @@ func TestBuildRouterKeepsCASFlowAfterConfirm(t *testing.T) {
 func TestBuildRouterKeepsSAMLFlowAfterConfirm(t *testing.T) {
 	t.Parallel()
 
-	router, err := buildRouter()
+	router, err := buildRouter(testAppConfig())
 	if err != nil {
 		t.Fatalf("buildRouter() error = %v", err)
 	}

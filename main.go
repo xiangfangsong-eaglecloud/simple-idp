@@ -80,7 +80,7 @@ func casLogin(c *gin.Context) {
 	c.Redirect(http.StatusFound, redirectUrl)
 }
 
-func buildRouter() (*gin.Engine, error) {
+func buildRouter(cfg appConfig) (*gin.Engine, error) {
 	r := gin.Default()
 
 	oauth2 := r.Group("/oauth2")
@@ -95,8 +95,8 @@ func buildRouter() (*gin.Engine, error) {
 	}
 
 	samlService, err := samlmock.NewService(samlmock.Config{
-		EntityID:        "http://localhost:8080/saml/metadata",
-		SSOURL:          "http://localhost:8080/saml/sso",
+		EntityID:        cfg.samlEntityID(),
+		SSOURL:          cfg.samlSSOURL(),
 		CertificatePath: "testdata/saml/idp.crt",
 		PrivateKeyPath:  "testdata/saml/idp.key",
 	})
@@ -219,7 +219,12 @@ func renderLoginPage(c *gin.Context, protocol string) {
 }
 
 func main() {
-	r, err := buildRouter()
+	cfg, err := loadConfig(defaultConfigPath)
+	if err != nil {
+		panic(err)
+	}
+
+	r, err := buildRouter(cfg)
 	if err != nil {
 		panic(err)
 	}
